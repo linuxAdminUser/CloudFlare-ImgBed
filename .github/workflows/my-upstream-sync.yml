@@ -1,0 +1,81 @@
+name: My Upstream Sync
+
+# Fork-owned sync workflow. Uses a PAT (SYNC_PAT) with Contents + Workflows
+# write access so upstream changes to .github/workflows/* can be synced.
+# The upstream-provided "Upstream Sync" workflow is disabled in this fork.
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      confirm_breaking_update:
+        description: "I have reviewed any compatibility update notice and agree to apply it if present"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: my-upstream-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest commits from upstream repo (PAT)
+    runs-on: ubuntu-latest
+    if: ${{ github.event.repository.fork }}
+
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT }}
+
+      - name: Check breaking update policy
+        id: breaking_guard
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          UPSTREAM_REPO: MarSeventh/CloudFlare-ImgBed
+          UPSTREAM_BRANCH: main
+          ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
+        run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
+
+      - name: Sync upstream changes
+        id: sync
+        if: steps.breaking_guard.outputs.blocked != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream_ref=refs/remotes/cloudflare-imgbed-upstream/main
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date."
+            exit 0
+          fi
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+          git log --oneline "HEAD..$upstream_ref"
+          if ! git merge --no-edit "$upstream_ref"; then
+            echo "::error::Upstream merge failed. Resolve conflicts manually before retrying."
+            git merge --abort || true
+            exit 1
+          fi
+          git push origin HEAD:main
+
+      - name: Complete breaking update notices
+        if: steps.sync.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
+
+      - name: Trigger Worker deploy
+        if: steps.sync.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
